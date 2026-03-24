@@ -17,6 +17,40 @@ USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
 ]
+COUNTRY_NAME_TO_CODE = {
+    'united states': 'US', 'united states of america': 'US', 'usa': 'US',
+    'indonesia': 'ID', 'mexico': 'MX', 'egypt': 'EG',
+    'india': 'IN', 'thailand': 'TH', 'argentina': 'AR',
+    'armenia': 'AM', 'georgia': 'GE', 'cyprus': 'CY',
+    'united arab emirates': 'AE', 'turkey': 'TR', 'türkiye': 'TR',
+    'germany': 'DE', 'united kingdom': 'GB', 'great britain': 'GB',
+    'france': 'FR', 'spain': 'ES', 'italy': 'IT',
+    'brazil': 'BR', 'canada': 'CA', 'australia': 'AU',
+    'japan': 'JP', 'south korea': 'KR', 'china': 'CN',
+    'russia': 'RU', 'netherlands': 'NL', 'portugal': 'PT',
+    'colombia': 'CO', 'chile': 'CL', 'peru': 'PE',
+    'south africa': 'ZA', 'nigeria': 'NG', 'kenya': 'KE',
+    'morocco': 'MA', 'tunisia': 'TN', 'lebanon': 'LB',
+    'israel': 'IL', 'jordan': 'JO', 'saudi arabia': 'SA',
+    'qatar': 'QA', 'bahrain': 'BH', 'kuwait': 'KW',
+    'oman': 'OM', 'pakistan': 'PK', 'bangladesh': 'BD',
+    'sri lanka': 'LK', 'nepal': 'NP', 'vietnam': 'VN',
+    'philippines': 'PH', 'malaysia': 'MY', 'singapore': 'SG',
+    'new zealand': 'NZ', 'ireland': 'IE', 'scotland': 'GB',
+    'wales': 'GB', 'sweden': 'SE', 'norway': 'NO',
+    'denmark': 'DK', 'finland': 'FI', 'poland': 'PL',
+    'czech republic': 'CZ', 'czechia': 'CZ', 'austria': 'AT',
+    'switzerland': 'CH', 'belgium': 'BE', 'greece': 'GR',
+    'croatia': 'HR', 'serbia': 'RS', 'romania': 'RO',
+    'bulgaria': 'BG', 'hungary': 'HU', 'ukraine': 'UA',
+    'costa rica': 'CR', 'panama': 'PA', 'jamaica': 'JM',
+    'puerto rico': 'PR', 'dominican republic': 'DO', 'cuba': 'CU',
+    'uruguay': 'UY', 'paraguay': 'PY', 'bolivia': 'BO',
+    'ecuador': 'EC', 'venezuela': 'VE', 'guatemala': 'GT',
+    'honduras': 'HN', 'el salvador': 'SV', 'nicaragua': 'NI',
+    'taiwan': 'TW', 'hong kong': 'HK', 'cambodia': 'KH',
+    'myanmar': 'MM', 'laos': 'LA',
+}
 
 
 class BaseParser(ABC):
@@ -253,3 +287,45 @@ class BaseParser(ABC):
         )
 
         return result
+
+    def _normalize_country(self, country_value):
+        """
+        Нормализует страну в 2-буквенный ISO-код.
+        Принимает: 'US', 'United States', 'usa', 'Indonesia' и т.д.
+        Возвращает: 'US', 'ID' и т.д.
+        """
+        if not country_value:
+            return ''
+
+        val = str(country_value).strip()
+
+        # Уже 2-буквенный код
+        if len(val) == 2:
+            return val.upper()
+
+        # 3-буквенный код — пробуем маппинг (основные)
+        if len(val) == 3:
+            iso3_map = {
+                'USA': 'US', 'GBR': 'GB', 'DEU': 'DE', 'FRA': 'FR',
+                'ESP': 'ES', 'ITA': 'IT', 'BRA': 'BR', 'CAN': 'CA',
+                'AUS': 'AU', 'JPN': 'JP', 'CHN': 'CN', 'IND': 'IN',
+                'MEX': 'MX', 'ARG': 'AR', 'IDN': 'ID', 'THA': 'TH',
+                'TUR': 'TR', 'EGY': 'EG', 'ARE': 'AE', 'GEO': 'GE',
+                'ARM': 'AM', 'CYP': 'CY',
+            }
+            upper = val.upper()
+            if upper in iso3_map:
+                return iso3_map[upper]
+
+        # Полное название
+        lower = val.lower()
+        if lower in COUNTRY_NAME_TO_CODE:
+            return COUNTRY_NAME_TO_CODE[lower]
+
+        # Если ничего не нашли — обрезаем до 2 символов
+        # (лучше чем падать)
+        self.logger.warning(
+            f"Unknown country '{val}', truncating to '{val[:2].upper()}'"
+        )
+        return val[:2].upper()
+    

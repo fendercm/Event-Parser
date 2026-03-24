@@ -15,21 +15,23 @@ COUNTRY_MAP = {
     'dubai':   {'country': 'AE', 'city': 'Dubai',   'lat': 25.2048, 'lng': 55.2708},
 }
 
-# AllEvents.in имеет внутренний API, используемый их фронтендом
-ALLEVENTS_API_URL = "https://allevents.in/api/index.php/events/web"
+# AllEvents.in: несколько возможных API-эндпоинтов
+ALLEVENTS_API_URLS = [
+    "https://allevents.in/api/index.php/events/web",
+    "https://allevents.in/api/index.php/events/web/search",
+]
 
 
 class AllEventsParser(BaseParser):
     """
     Парсер AllEvents.in
 
-    Стратегия:
-    1. Сначала пробуем API (быстро, без блокировок)
-    2. Если API не работает — Playwright с эмуляцией поведения
+    1. API (несколько эндпоинтов)
+    2. Прямой HTML scraping
+    3. Playwright fallback
     """
 
     def _get_location(self):
-        """Определяем город из URL источника"""
         url = self.source.url.lower()
         for key, location in COUNTRY_MAP.items():
             if key in url:
@@ -37,7 +39,6 @@ class AllEventsParser(BaseParser):
         return {'country': '', 'city': '', 'lat': 0, 'lng': 0}
 
     def _extract_city_from_url(self):
-        """Извлекаем название города из URL"""
         url = self.source.url.lower()
         for key in COUNTRY_MAP:
             if key in url:
@@ -45,41 +46,52 @@ class AllEventsParser(BaseParser):
         return None
 
     def _extract_category_from_url(self):
-        """Извлекаем категорию из URL (parties, concerts и т.д.)"""
         url = self.source.url.lower()
-        # URL вида: https://allevents.in/cairo/parties
         parts = url.rstrip('/').split('/')
         if len(parts) >= 2:
             last = parts[-1]
-            # Проверяем, что это не город, а категория
             if last not in COUNTRY_MAP:
                 return last
         return "all"
 
     def fetch_events(self):
-        """Загрузка событий: API → Playwright fallback"""
-
-        # Шаг 1: пробуем API
+        # Шаг 1: API
         events = self._fetch_via_api()
         if events:
             return events
 
-        # Шаг 2: Playwright fallback
-        self.logger.info("AllEvents: API не вернул данных, пробуем Playwright")
+        # Шаг 2: HTML (requests)
+        self.logger.info("AllEvents: API не вернул данных, пробуем HTML")
+        events = self._fetch_via_html()
+        if events:
+            return events
+
+        # Шаг 3: Playwright
+        self.logger.info("AllEvents: HTML не сработал, пробуем Playwright")
         return self._fetch_via_playwright()
 
     def _fetch_via_api(self):
-        """Загрузка через внутренний API AllEvents.in"""
         city_name = self._extract_city_from_url()
         location = self._get_location()
         category = self._extract_category_from_url()
 
         if not city_name:
             self.logger.warning(
-                f"AllEvents: не удалось определить город из {self.source.url}"
+                f"AllEvents: не удалось определить город из "
+                f"{self.source.url}"
             )
             return []
 
+        for api_url in ALLEVENTS_API_URLS:
+            events = self._try_api_endpoint(
+                api_url, city_name, location, category
+            )
+            if events:
+                return events
+
+        return []
+
+    def _try_api_endpoint(self, api_url, city_name, location, category):
         events = []
         page = 1
         max_pages = 5
@@ -91,16 +103,16 @@ class AllEventsParser(BaseParser):
                 "page": page,
             }
 
-            # Если есть координаты — добавляем
             if location.get('lat') and location.get('lng'):
                 params["lat"] = location['lat']
                 params["lng"] = location['lng']
 
             headers = {
                 "User-Agent": self._get_random_ua(),
-                "Accept": "application/json",
+                "Accept": "application/json, text/javascript, */*; q=0.01",
                 "Referer": self.source.url,
                 "Accept-Language": "en-US,en;q=0.9",
+                "X-Requested-With": "XMLHttpRequest",
             }
 
             try:
@@ -108,34 +120,31 @@ class AllEventsParser(BaseParser):
                     time.sleep(random.uniform(1, 3))
 
                 response = requests.get(
-                    ALLEVENTS_API_URL,
+                    api_url,
                     params=params,
                     headers=headers,
                     timeout=30
                 )
 
                 self.logger.debug(
-                    f"AllEvents API: status={response.status_code}, "
-                    f"url={response.url}"
+                    f"AllEvents API: {api_url} status={response.status_code}"
                 )
 
                 if response.status_code != 200:
                     self.logger.warning(
-                        f"AllEvents API returned {response.status_code}"
+                        f"AllEvents API {response.status_code} at {api_url}"
                     )
                     return []
 
-                # Проверяем, что это JSON
                 content_type = response.headers.get('Content-Type', '')
                 if 'json' not in content_type and 'javascript' not in content_type:
-                    self.logger.warning(
-                        f"AllEvents API returned non-JSON: {content_type}"
+                    self.logger.debug(
+                        f"AllEvents non-JSON: {content_type}"
                     )
                     return []
 
                 data = response.json()
 
-                # Формат ответа может отличаться
                 if isinstance(data, dict):
                     items = (
                         data.get('data', [])
@@ -151,25 +160,64 @@ class AllEventsParser(BaseParser):
                     break
 
                 events.extend(items)
-
                 self.logger.info(
-                    f"AllEvents API page={page}: {len(items)} events "
-                    f"(total: {len(events)})"
+                    f"AllEvents API page={page}: {len(items)} events"
                 )
-
                 page += 1
 
             except requests.exceptions.RequestException as e:
-                self.logger.warning(f"AllEvents API request failed: {e}")
+                self.logger.warning(f"AllEvents API error: {e}")
                 return []
             except (ValueError, json.JSONDecodeError) as e:
-                self.logger.warning(f"AllEvents API JSON error: {e}")
+                self.logger.warning(f"AllEvents JSON error: {e}")
                 return []
 
         return events
 
+    def _fetch_via_html(self):
+        """Пробуем загрузить HTML напрямую (без Playwright)"""
+        url = self.source.url
+
+        headers = {
+            "User-Agent": self._get_random_ua(),
+            "Accept": (
+                "text/html,application/xhtml+xml,"
+                "application/xml;q=0.9,*/*;q=0.8"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate, br",
+            "Connection": "keep-alive",
+        }
+
+        try:
+            response = requests.get(
+                url, headers=headers, timeout=30
+            )
+
+            if response.status_code != 200:
+                self.logger.debug(
+                    f"AllEvents HTML: {response.status_code}"
+                )
+                return []
+
+            html = response.text
+
+            if len(html) < 5000:
+                self.logger.debug("AllEvents HTML: too short")
+                return []
+
+            events = self._parse_all_formats(html)
+            if events:
+                self.logger.info(
+                    f"AllEvents HTML: {len(events)} events"
+                )
+            return events
+
+        except requests.exceptions.RequestException as e:
+            self.logger.debug(f"AllEvents HTML error: {e}")
+            return []
+
     def _fetch_via_playwright(self):
-        """Fallback: Playwright с эмуляцией поведения"""
         url = self.source.url
         events = []
 
@@ -177,8 +225,12 @@ class AllEventsParser(BaseParser):
 
         result = self._fetch_with_playwright(
             url=url,
-            wait_selector='a[href*="/event/"], div.event-card, article',
-            wait_time=8
+            wait_selector=(
+                'a[href*="/event/"], a[href*="/e/"], '
+                'div[class*="event"], article, '
+                'li[class*="event"], div[data-event]'
+            ),
+            wait_time=10
         )
 
         if not result['success']:
@@ -189,31 +241,53 @@ class AllEventsParser(BaseParser):
 
         html = result['html']
         html_len = len(html)
-        self.logger.info(f"AllEvents Playwright: HTML length = {html_len}")
+        self.logger.info(
+            f"AllEvents Playwright: HTML length = {html_len}"
+        )
 
-        # Если HTML слишком короткий — WAF заглушка
         if html_len < 5000:
-            self.logger.warning(
-                "AllEvents: HTML too short — likely WAF block page"
-            )
+            self.logger.warning("AllEvents: HTML too short — WAF block")
             return []
 
-        # Пробуем извлечь JSON-LD данные из HTML
-        events_from_jsonld = self._extract_jsonld(html)
-        if events_from_jsonld:
-            self.logger.info(
-                f"AllEvents: extracted {len(events_from_jsonld)} events "
-                f"from JSON-LD"
-            )
-            return events_from_jsonld
+        events = self._parse_all_formats(html)
+        self.logger.info(
+            f"AllEvents Playwright: {len(events)} events from HTML"
+        )
+        return events
 
-        # Fallback на CSS-селекторы
+    def _parse_all_formats(self, html):
+        """Пробуем все способы извлечения событий из HTML"""
+
+        # 1. JSON-LD
+        events = self._extract_jsonld(html)
+        if events:
+            return events
+
+        # 2. __NEXT_DATA__ (если это Next.js)
+        events = self._extract_next_data(html)
+        if events:
+            return events
+
+        # 3. Inline JSON (встроенные данные)
+        events = self._extract_inline_json(html)
+        if events:
+            return events
+
+        # 4. CSS-селекторы
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, 'html.parser')
-
-        # Ищем ссылки на события
-        links = soup.select('a[href*="/event/"], a[href*="/e/"]')
+        events = []
         seen_urls = set()
+
+        selectors = [
+            'a[href*="/event/"]',
+            'a[href*="/e/"]',
+            'a[href*="allevents.in/"][href*="event"]',
+        ]
+
+        links = []
+        for sel in selectors:
+            links.extend(soup.select(sel))
 
         for link in links:
             try:
@@ -222,7 +296,6 @@ class AllEventsParser(BaseParser):
                     continue
                 seen_urls.add(href)
 
-                # Ищем текст заголовка
                 title_el = link.select_one(
                     'h3, h4, h2, .title, .event-title, span'
                 )
@@ -236,8 +309,7 @@ class AllEventsParser(BaseParser):
                     continue
 
                 full_url = (
-                    href
-                    if href.startswith('http')
+                    href if href.startswith('http')
                     else f'https://allevents.in{href}'
                 )
 
@@ -245,24 +317,20 @@ class AllEventsParser(BaseParser):
                     'event_id': f'ae-{hash(href) & 0xFFFFFFFF}',
                     'eventname': title[:200],
                     'event_url': full_url,
-                    '_from_playwright': True,
+                    '_from_html': True,
                 })
 
-            except Exception as e:
-                self.logger.debug(f"AllEvents: error parsing link: {e}")
+            except Exception:
                 continue
 
-        self.logger.info(
-            f"AllEvents Playwright: found {len(events)} events from HTML"
-        )
         return events
 
     def _extract_jsonld(self, html):
-        """Извлечение событий из JSON-LD (schema.org)"""
-        import re
         events = []
-
-        pattern = r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>'
+        pattern = (
+            r'<script[^>]*type="application/ld\+json"[^>]*>'
+            r'(.*?)</script>'
+        )
         matches = re.findall(pattern, html, re.DOTALL)
 
         for match in matches:
@@ -270,7 +338,10 @@ class AllEventsParser(BaseParser):
                 data = json.loads(match)
                 items = data if isinstance(data, list) else [data]
                 for item in items:
-                    if item.get('@type') in ('Event', 'MusicEvent', 'SocialEvent'):
+                    if item.get('@type') in (
+                        'Event', 'MusicEvent', 'SocialEvent'
+                    ):
+                        loc = item.get('location', {})
                         events.append({
                             'event_id': item.get('identifier', ''),
                             'eventname': item.get('name', ''),
@@ -280,9 +351,8 @@ class AllEventsParser(BaseParser):
                             'description': item.get('description', ''),
                             'banner_url': item.get('image', ''),
                             'venue': (
-                                item.get('location', {}).get('name', '')
-                                if isinstance(item.get('location'), dict)
-                                else ''
+                                loc.get('name', '')
+                                if isinstance(loc, dict) else ''
                             ),
                             '_from_jsonld': True,
                         })
@@ -291,11 +361,115 @@ class AllEventsParser(BaseParser):
 
         return events
 
+    def _extract_next_data(self, html):
+        """Извлечение из Next.js __NEXT_DATA__"""
+        match = re.search(
+            r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>',
+            html, re.DOTALL
+        )
+        if not match:
+            return []
+
+        try:
+            data = json.loads(match.group(1))
+            events = []
+            self._find_events_in_obj(data, events)
+            return events
+        except (json.JSONDecodeError, TypeError):
+            return []
+
+    def _extract_inline_json(self, html):
+        """Поиск JSON-массивов с событиями в inline-скриптах"""
+        events = []
+        # Ищем паттерны типа window.__data = [...] или var events = [...]
+        patterns = [
+            r'window\.__data\s*=\s*(\[.*?\]);',
+            r'var\s+events?\s*=\s*(\[.*?\]);',
+            r'"events"\s*:\s*(\[.*?\])',
+        ]
+
+        for pattern in patterns:
+            matches = re.findall(pattern, html, re.DOTALL)
+            for match in matches:
+                try:
+                    data = json.loads(match)
+                    if isinstance(data, list) and data:
+                        for item in data:
+                            if isinstance(item, dict) and (
+                                item.get('name')
+                                or item.get('eventname')
+                                or item.get('title')
+                            ):
+                                events.append({
+                                    'event_id': (
+                                        item.get('event_id', '')
+                                        or item.get('id', '')
+                                        or f"ae-{hash(str(item)) & 0xFFFFFFFF}"
+                                    ),
+                                    'eventname': (
+                                        item.get('eventname', '')
+                                        or item.get('name', '')
+                                        or item.get('title', '')
+                                    ),
+                                    'event_url': (
+                                        item.get('event_url', '')
+                                        or item.get('url', '')
+                                    ),
+                                    'start_date': (
+                                        item.get('start_date', '')
+                                        or item.get('startDate', '')
+                                    ),
+                                    'venue': (
+                                        item.get('venue', '')
+                                        or item.get('venue_name', '')
+                                    ),
+                                    '_from_inline': True,
+                                })
+                except (json.JSONDecodeError, TypeError):
+                    continue
+
+        return events
+
+    def _find_events_in_obj(self, obj, results, depth=0):
+        """Рекурсивный поиск объектов-событий"""
+        if depth > 8:
+            return
+
+        if isinstance(obj, dict):
+            if (
+                (obj.get('name') or obj.get('eventname'))
+                and (obj.get('url') or obj.get('event_url')
+                     or obj.get('startDate'))
+            ):
+                results.append({
+                    'event_id': (
+                        obj.get('event_id', '')
+                        or obj.get('id', '')
+                        or f"ae-{hash(str(obj.get('url', ''))) & 0xFFFFFFFF}"
+                    ),
+                    'eventname': (
+                        obj.get('eventname', '')
+                        or obj.get('name', '')
+                    ),
+                    'event_url': (
+                        obj.get('event_url', '')
+                        or obj.get('url', '')
+                    ),
+                    'start_date': obj.get('startDate', ''),
+                    'venue': obj.get('venue', ''),
+                    '_from_next': True,
+                })
+            else:
+                for v in obj.values():
+                    self._find_events_in_obj(v, results, depth + 1)
+
+        elif isinstance(obj, list):
+            for item in obj:
+                self._find_events_in_obj(item, results, depth + 1)
+
     def parse_event(self, raw_data):
-        """Преобразование сырых данных → dict для Event модели"""
         location = self._get_location()
 
-        # Парсим дату
         event_date = None
         date_str = (
             raw_data.get('start_date', '')
@@ -313,7 +487,6 @@ class AllEventsParser(BaseParser):
             except (ValueError, TypeError):
                 pass
 
-        # Event end
         event_end = None
         end_str = (
             raw_data.get('end_date', '')
@@ -330,14 +503,12 @@ class AllEventsParser(BaseParser):
             except (ValueError, TypeError):
                 pass
 
-        # external_id
         ext_id = (
             raw_data.get('event_id', '')
             or raw_data.get('id', '')
             or f"ae-{hash(raw_data.get('event_url', '')) & 0xFFFFFFFF}"
         )
 
-        # source_url
         source_url = (
             raw_data.get('event_url', '')
             or raw_data.get('url', '')
@@ -354,7 +525,7 @@ class AllEventsParser(BaseParser):
             ),
             'description': raw_data.get('description', '') or '',
             'media_files': [],
-            'country': location.get('country', ''),
+            'country': self._normalize_country(location.get('country', '')),
             'city': (
                 raw_data.get('city', '')
                 or location.get('city', '')
