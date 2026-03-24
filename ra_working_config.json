@@ -1,0 +1,16 @@
+{
+  "areaId": null,
+  "areaId_desc": "NULL areaId",
+  "type": "PICKS",
+  "count": 10,
+  "sample_event": {
+    "id": "2364440",
+    "title": "XOXA x QFC x Manual Smiles with FAFF",
+    "date": "2026-03-28T00:00:00.000",
+    "venue": {
+      "name": "The Carpet Shop",
+      "address": "Arch 164, 115 Rye Lane, London SE15 4ST, United Kingdom"
+    },
+    "lineup": "<artist id=\"104703\">FAFF</artist> <artist id=\"43464\">Azo</artist> <artist id=\"115142\">Vera Moro</artist> <artist id=\"83335\">Panooc</artist> <artist id=\"131216\">Manual Smiles</artist>"
+  }
+}
