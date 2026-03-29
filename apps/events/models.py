@@ -66,9 +66,9 @@ class Event(models.Model):
 
     # === География ===
     country = models.CharField(
-        max_length=2,
-        choices=COUNTRY_CHOICES,
+        max_length=100,  # <-- Сделали с запасом
         blank=True,
+        null=True,  # <-- Позволяем БД хранить пустоту, чтобы не было ошибок
         verbose_name='Страна'
     )
     city = models.CharField(

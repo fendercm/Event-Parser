@@ -55,6 +55,45 @@ class SourcePreset(models.Model):
         default=True,
         verbose_name='Активен'
     )
+
+    # === Telegram (юзер-бот) ===
+    tg_api_id = models.CharField(
+        max_length=50,
+        blank=True,
+        verbose_name='Telegram API ID'
+    )
+    tg_api_hash = models.CharField(
+        max_length=100,
+        blank=True,
+        verbose_name='Telegram API Hash'
+    )
+    tg_session_name = models.CharField(
+        max_length=100,
+        blank=True,
+        verbose_name='Telegram сессия (имя файла)'
+    )
+    tg_phone = models.CharField(
+        max_length=20,
+        blank=True,
+        verbose_name='Telegram номер телефона'
+    )
+
+    # === Facebook ===
+    fb_email = models.CharField(
+        max_length=255,
+        blank=True,
+        verbose_name='Facebook Email'
+    )
+    fb_password = models.CharField(
+        max_length=255,
+        blank=True,
+        verbose_name='Facebook пароль'
+    )
+    fb_cookies = models.TextField(
+        blank=True,
+        verbose_name='Facebook cookies (JSON)'
+    )
+
     created_at = models.DateTimeField(
         auto_now_add=True,
         verbose_name='Дата создания'

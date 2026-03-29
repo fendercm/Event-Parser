@@ -10,464 +10,310 @@ from apps.parser.base import BaseParser
 from django.utils import timezone
 from bs4 import BeautifulSoup
 
-COUNTRY_CODES = {
-    'indonesia': 'ID',
-    'mexico': 'MX',
-    'usa': 'US',
-    'united states': 'US',
-    'uk': 'GB',
-    'united kingdom': 'GB',
-    'germany': 'DE',
-    'bali': 'ID',
+JAMBASE_SLUG_TO_CODE = {
+    '/id': 'ID', 'indonesia': 'ID',
+    '/eg': 'EG', 'egypt': 'EG',
+    '/in': 'IN', 'india': 'IN',
+    '/th': 'TH', 'thailand': 'TH',
+    '/ar': 'AR', 'argentina': 'AR',
+    '/am': 'AM', 'armenia': 'AM',
+    '/ge': 'GE', 'georgia': 'GE',
+    '/cy': 'CY', 'cyprus': 'CY',
+    '/mx': 'MX', 'mexico': 'MX',
+    '/ae': 'AE', 'dubai': 'AE', 'uae': 'AE',
+    '/us': 'US', 'usa': 'US',
+    '/tr': 'TR', 'turkey': 'TR',
 }
 
 
 class JamBaseParser(BaseParser):
-    """Парсер JamBase: API → HTML scraping fallback"""
+    """
+    JamBase API (schema.org формат).
+
+    КЛЮЧЕВОЕ:
+    - Фильтр по стране: geoCountryIso2 (НЕ country!)
+    - addressCountry — DICT: {'identifier': 'US', 'name': '...'}
+    - addressRegion — DICT: {'identifier': 'US-FL', 'name': '...'}
+    - performer[].name → артисты
+    - performer[].genre → жанры
+    - offers[].url → билеты
+    """
 
     API_URL = "https://www.jambase.com/jb-api/v1/events"
-    SITE_URL = "https://www.jambase.com"
 
-    def _get_country_code(self):
+    def _get_target_country(self):
         countries = self._get_countries()
         if countries:
-            return countries[0]
-
-        name = self.source.name.lower()
-        url = self.source.url.lower()
-        combined = f"{name} {url}"
-
-        for key, code in COUNTRY_CODES.items():
+            c = countries[0].upper().strip()
+            if len(c) == 2:
+                return c
+        combined = f"{self.source.name} {self.source.url}".lower()
+        for key, code in JAMBASE_SLUG_TO_CODE.items():
             if key in combined:
                 return code
         return ''
 
+    # ===== ИЗВЛЕЧЕНИЕ ИЗ SCHEMA.ORG =====
+
+    def _get_country_from_addr(self, addr):
+        """
+        addressCountry может быть:
+        - dict: {'identifier': 'US', 'name': 'United States'}
+        - string: 'US' или 'United States'
+        """
+        if not addr:
+            return ''
+        ac = addr.get('addressCountry', '')
+        if isinstance(ac, dict):
+            # Используем identifier (ISO-2 код)
+            return ac.get('identifier', '') or ''
+        return str(ac) if ac else ''
+
+    def _get_region_name(self, addr):
+        """addressRegion может быть dict или string"""
+        if not addr:
+            return ''
+        ar = addr.get('addressRegion', '')
+        if isinstance(ar, dict):
+            return ar.get('name', '') or ''
+        return str(ar) if ar else ''
+
+    def _extract_venue(self, raw):
+        """location → venue info"""
+        r = {
+            'venue_name': '', 'venue_address': '',
+            'city': '', 'region': '',
+            'country_code': '',
+            'latitude': None, 'longitude': None,
+        }
+
+        loc = raw.get('location')
+        if isinstance(loc, dict):
+            r['venue_name'] = loc.get('name', '') or ''
+
+            addr = loc.get('address')
+            if isinstance(addr, dict):
+                street = addr.get('streetAddress', '') or ''
+                city = addr.get('addressLocality', '') or ''
+                region = self._get_region_name(addr)
+                postal = addr.get('postalCode', '') or ''
+                country_code = self._get_country_from_addr(addr)
+
+                r['city'] = city
+                r['region'] = region
+                r['country_code'] = country_code
+
+                parts = [
+                    p for p in [street, city, region, postal]
+                    if p
+                ]
+                r['venue_address'] = ', '.join(parts)
+
+            geo = loc.get('geo')
+            if isinstance(geo, dict):
+                try:
+                    lat = geo.get('latitude')
+                    lng = geo.get('longitude')
+                    if lat:
+                        r['latitude'] = float(lat)
+                    if lng:
+                        r['longitude'] = float(lng)
+                except (ValueError, TypeError):
+                    pass
+
+        elif isinstance(loc, str):
+            r['venue_name'] = loc
+
+        return r
+
+    def _extract_artists(self, raw):
+        """performer → list of names"""
+        performers = raw.get('performer') or []
+        if not isinstance(performers, list):
+            performers = [performers]
+        return [
+            p.get('name', '')
+            for p in performers
+            if isinstance(p, dict) and p.get('name')
+        ]
+
+    def _extract_genres(self, raw):
+        """performer[].genre → unique genres"""
+        performers = raw.get('performer') or []
+        if not isinstance(performers, list):
+            performers = [performers]
+        genres = set()
+        for p in performers:
+            if isinstance(p, dict):
+                g = p.get('genre', [])
+                if isinstance(g, list):
+                    genres.update(g)
+                elif isinstance(g, str) and g:
+                    genres.add(g)
+        return ', '.join(sorted(genres))
+
+    def _extract_ticket_url(self, raw):
+        offers = raw.get('offers')
+        if isinstance(offers, list) and offers:
+            for o in offers:
+                if isinstance(o, dict):
+                    url = o.get('url', '')
+                    if url:
+                        return url
+        elif isinstance(offers, dict):
+            return offers.get('url', '') or ''
+        return ''
+
+    def _extract_image(self, raw):
+        img = raw.get('image', '') or ''
+        if isinstance(img, list) and img:
+            img = img[0]
+        if isinstance(img, dict):
+            img = img.get('url', '') or ''
+        return str(img) if img else ''
+
+    # ===== ЗАГРУЗКА =====
+
     def fetch_events(self):
-        country_code = self._get_country_code()
-        if not country_code:
+        target = self._get_target_country()
+        if not target:
             self.logger.warning(
-                f"JamBase: can't determine country for {self.source.name}"
+                f"JamBase: no target country for "
+                f"{self.source.name}"
             )
             return []
 
-        events = self._fetch_via_api(country_code)
-        if events:
-            return events
+        raw = self._fetch_via_api(target)
+        if not raw:
+            return []
 
-        self.logger.info("JamBase: API failed, switching to HTML scraping")
-        return self._fetch_via_html(country_code)
+        # Фильтр по стране
+        filtered = []
+        for ev in raw:
+            venue = self._extract_venue(ev)
+            ev_country = self._normalize_country(
+                venue.get('country_code', '')
+            )
+            if ev_country == target:
+                filtered.append(ev)
+            elif not ev_country:
+                filtered.append(ev)
+
+        self.logger.info(
+            f"JamBase [{target}]: {len(raw)} → "
+            f"{len(filtered)} match"
+        )
+        return filtered
 
     def _fetch_via_api(self, country_code):
-        api_key = self._get_api_key() or os.getenv('JAMBASE_API_KEY', '')
+        api_key = (
+            self._get_api_key()
+            or os.getenv('JAMBASE_API_KEY', '')
+        )
         if not api_key:
-            self.logger.info("JamBase: no API key, skipping API")
+            self.logger.warning("JamBase: no API key")
             return []
 
         today = datetime.now().strftime('%Y-%m-%d')
-        end_date = (datetime.now() + timedelta(days=30)).strftime('%Y-%m-%d')
+        end = (datetime.now() + timedelta(days=30)).strftime(
+            '%Y-%m-%d'
+        )
 
+        # ===== ИСПРАВЛЕНО: geoCountryIso2 =====
         params = {
             'apikey': api_key,
-            'country': country_code,
+            'geoCountryIso2': country_code,
             'eventDateFrom': today,
-            'eventDateTo': end_date,
+            'eventDateTo': end,
             'perPage': 50,
         }
 
         headers = {
             'User-Agent': self._get_random_ua(),
             'Accept': 'application/json',
-            'Accept-Language': 'en-US,en;q=0.9',
             'Referer': 'https://www.jambase.com/',
         }
 
+        resp = self._request_with_retry(
+            'GET', self.API_URL,
+            max_retries=3, timeout=90,
+            params=params, headers=headers
+        )
+
+        if resp is None:
+            return []
+
+        if resp.status_code != 200:
+            self.logger.warning(
+                f"JamBase API: {resp.status_code}"
+            )
+            return []
+
+        ct = resp.headers.get('Content-Type', '')
+        if 'json' not in ct:
+            self.logger.warning(f"JamBase non-JSON: {ct}")
+            return []
+
         try:
-            response = requests.get(
-                self.API_URL,
-                params=params,
-                headers=headers,
-                timeout=30
-            )
-
-            if response.status_code in (401, 403, 404):
-                self.logger.warning(
-                    f"JamBase API {response.status_code}"
-                )
-                return []
-
-            if response.status_code != 200:
-                self.logger.warning(
-                    f"JamBase API status: {response.status_code}"
-                )
-                return []
-
-            content_type = response.headers.get('Content-Type', '')
-            if 'json' not in content_type:
-                self.logger.warning(
-                    f"JamBase API non-JSON: {content_type}"
-                )
-                return []
-
-            data = response.json()
-            events = data.get('events', [])
-
-            # ========== DEBUG: проверяем структуру первого события ==========
-            if events:
-                first = events[0]
-                self.logger.info(
-                    f"JamBase API: {len(events)} events. "
-                    f"First event keys: {list(first.keys())}"
-                )
-                loc = first.get('location', {})
-                if isinstance(loc, dict):
-                    self.logger.info(
-                        f"  location.name = {loc.get('name', '?')}, "
-                        f"  address keys = "
-                        f"{list(loc.get('address', {}).keys()) if isinstance(loc.get('address'), dict) else loc.get('address', '?')}"
-                    )
-                else:
-                    self.logger.info(f"  location = {loc}")
-
-                # Проверяем есть ли venue ключ (вдруг формат другой)
-                if 'venue' in first:
-                    self.logger.info(f"  venue = {first['venue']}")
-            # ================================================================
-
-            return events
-
-        except requests.exceptions.RequestException as e:
-            self.logger.warning(f"JamBase API error: {e}")
-            return []
+            data = resp.json()
         except (ValueError, json.JSONDecodeError) as e:
-            self.logger.warning(f"JamBase API JSON error: {e}")
+            self.logger.warning(f"JamBase JSON: {e}")
             return []
 
-    def _fetch_via_html(self, country_code):
-        country_lower = country_code.lower()
-        url = f"{self.SITE_URL}/concerts/{country_lower}"
+        events = data.get('events', [])
 
-        events = []
-        page = 1
-        max_pages = 5
-
-        while page <= max_pages:
-            page_url = f"{url}?page={page}" if page > 1 else url
-
-            try:
-                if page > 1:
-                    time.sleep(random.uniform(2, 4))
-
-                headers = {
-                    'User-Agent': self._get_random_ua(),
-                    'Accept': (
-                        'text/html,application/xhtml+xml,'
-                        'application/xml;q=0.9,*/*;q=0.8'
-                    ),
-                    'Accept-Language': 'en-US,en;q=0.9',
-                }
-
-                response = requests.get(
-                    page_url, headers=headers, timeout=30
-                )
-
-                if response.status_code == 200:
-                    html = response.text
-                else:
-                    self.logger.info(
-                        f"JamBase HTML {response.status_code}, "
-                        f"trying Playwright..."
-                    )
-                    result = self._fetch_with_playwright(
-                        url=page_url,
-                        wait_selector='article, a[href*="/show/"]',
-                        wait_time=6
-                    )
-                    if not result['success']:
-                        break
-                    html = result['html']
-
-                if len(html) < 3000:
-                    break
-
-                page_events = self._parse_html_page(html)
-                if not page_events:
-                    break
-
-                events.extend(page_events)
-                self.logger.info(
-                    f"JamBase HTML page={page}: "
-                    f"{len(page_events)} events"
-                )
-                page += 1
-
-            except Exception as e:
-                self.logger.error(f"JamBase HTML error: {e}")
-                break
+        if events:
+            v = self._extract_venue(events[0])
+            self.logger.info(
+                f"JamBase API: {len(events)} events, "
+                f"first venue='{v['venue_name']}', "
+                f"country='{v['country_code']}'"
+            )
 
         return events
 
-    def _parse_html_page(self, html):
-        events = []
+    # ===== ПАРСИНГ =====
 
-        jsonld_events = self._extract_jsonld(html)
-        if jsonld_events:
-            return jsonld_events
+    def parse_event(self, raw):
+        target = self._get_target_country()
+        venue = self._extract_venue(raw)
+        artists = self._extract_artists(raw)
+        genre = self._extract_genres(raw)
+        ticket_url = self._extract_ticket_url(raw)
+        image = self._extract_image(raw)
 
-        soup = BeautifulSoup(html, 'html.parser')
-        links = soup.select('a[href*="/show/"]')
-        seen = set()
+        # Страна: из venue → нормализация
+        country_raw = venue.get('country_code', '')
+        country = self._normalize_country(country_raw) or target
 
-        for link in links:
-            href = link.get('href', '')
-            if not href or href in seen:
-                continue
-            seen.add(href)
-
-            title = link.get_text(strip=True)
-            if len(title) < 3:
-                continue
-
-            full_url = (
-                href if href.startswith('http')
-                else f"{self.SITE_URL}{href}"
-            )
-
-            match = re.search(r'/show/([^/]+)', href)
-            event_id = (
-                match.group(1) if match
-                else str(hash(href) & 0xFFFFFFFF)
-            )
-
-            events.append({
-                'id': f'jb-{event_id}',
-                'name': title[:200],
-                'url': full_url,
-                '_from_html': True,
-            })
-
-        return events
-
-    def _extract_jsonld(self, html):
-        events = []
-        pattern = (
-            r'<script[^>]*type="application/ld\+json"[^>]*>'
-            r'(.*?)</script>'
+        # Даты
+        event_date = self._parse_date(
+            raw.get('startDate', '')
         )
-        matches = re.findall(pattern, html, re.DOTALL)
-
-        for match in matches:
-            try:
-                data = json.loads(match)
-                items = data if isinstance(data, list) else [data]
-                for item in items:
-                    if item.get('@type') in (
-                        'Event', 'MusicEvent', 'Festival', 'Concert'
-                    ):
-                        # Нормализуем в единый формат (schema.org)
-                        # JSON-LD уже в schema.org формате — передаём как есть
-                        events.append(item)
-            except (json.JSONDecodeError, TypeError, AttributeError):
-                continue
-
-        return events
-
-    # ==================== ГЛАВНОЕ ИСПРАВЛЕНИЕ ====================
-
-    def _extract_venue(self, raw_data):
-        """
-        Извлечение данных площадки из ЛЮБОГО формата:
-        - JamBase API:  raw_data['location'] (schema.org)
-        - JSON-LD:      raw_data['location'] (schema.org)
-        - HTML scraper:  может не быть
-        - Старый формат: raw_data['venue']
-
-        Returns:
-            dict с ключами: name, address, city, region,
-                            country, latitude, longitude
-        """
-        result = {
-            'name': '',
-            'address': '',
-            'city': '',
-            'region': '',
-            'country': '',
-            'latitude': None,
-            'longitude': None,
-        }
-
-        # === Вариант 1: 'location' (schema.org / JamBase API) ===
-        loc = raw_data.get('location')
-        if isinstance(loc, dict):
-            result['name'] = loc.get('name', '')
-
-            addr = loc.get('address', {})
-            if isinstance(addr, dict):
-                result['address'] = addr.get('streetAddress', '')
-                result['city'] = addr.get('addressLocality', '')
-                result['region'] = addr.get('addressRegion', '')
-                result['country'] = addr.get('addressCountry', '')
-
-                # Если streetAddress пустой, собираем полный адрес
-                if not result['address']:
-                    parts = [
-                        addr.get('streetAddress', ''),
-                        addr.get('addressLocality', ''),
-                        addr.get('addressRegion', ''),
-                        addr.get('postalCode', ''),
-                    ]
-                    result['address'] = ', '.join(
-                        p for p in parts if p
-                    )
-            elif isinstance(addr, str):
-                result['address'] = addr
-
-            geo = loc.get('geo', {})
-            if isinstance(geo, dict):
-                result['latitude'] = geo.get('latitude')
-                result['longitude'] = geo.get('longitude')
-
-        elif isinstance(loc, str):
-            result['name'] = loc
-
-        # === Вариант 2: 'venue' (старый/кастомный формат) ===
-        if not result['name']:
-            venue = raw_data.get('venue', {})
-            if isinstance(venue, dict):
-                result['name'] = venue.get('name', '')
-                result['address'] = (
-                    venue.get('address', '')
-                    or venue.get('streetAddress', '')
-                )
-                result['city'] = (
-                    venue.get('city', '')
-                    or venue.get('addressLocality', '')
-                )
-                result['latitude'] = venue.get('latitude')
-                result['longitude'] = venue.get('longitude')
-            elif isinstance(venue, str):
-                result['name'] = venue
-
-        # === Вариант 3: поля верхнего уровня ===
-        if not result['name']:
-            result['name'] = (
-                raw_data.get('venue_name', '')
-                or raw_data.get('venueName', '')
-            )
-        if not result['address']:
-            result['address'] = (
-                raw_data.get('venue_address', '')
-                or raw_data.get('venueAddress', '')
-            )
-
-        return result
-
-    def _extract_artists(self, raw_data):
-        """
-        Извлечение артистов из ЛЮБОГО формата:
-        - JamBase API:  raw_data['performer'] (schema.org)
-        - Кастомный:    raw_data['artists']
-        """
-        # Пробуем оба ключа
-        artists_raw = (
-            raw_data.get('performer', [])
-            or raw_data.get('artists', [])
-            or []
+        event_end = self._parse_date(
+            raw.get('endDate', '')
         )
 
-        if not isinstance(artists_raw, list):
-            artists_raw = [artists_raw]
-
-        names = []
-        for a in artists_raw:
-            if isinstance(a, dict):
-                name = a.get('name', '')
-                if name:
-                    names.append(name)
-            elif isinstance(a, str) and a:
-                names.append(a)
-
-        return names
-
-    def _extract_ticket_url(self, raw_data):
-        """Извлечение URL билетов из schema.org offers"""
-        # schema.org format
-        offers = raw_data.get('offers', {})
-        if isinstance(offers, dict):
-            return offers.get('url', '')
-        if isinstance(offers, list) and offers:
-            first = offers[0]
-            if isinstance(first, dict):
-                return first.get('url', '')
-
-        return raw_data.get('ticketUrl', '') or ''
-
-    def parse_event(self, raw_data):
-        """Конвертация → Event dict"""
-        country_code = self._get_country_code()
-
-        # ===== VENUE (исправлено!) =====
-        venue = self._extract_venue(raw_data)
-
-        # ===== ARTISTS (исправлено!) =====
-        artist_names = self._extract_artists(raw_data)
-
-        # ===== TICKET URL =====
-        ticket_url = self._extract_ticket_url(raw_data)
-
-        # ===== ДАТА НАЧАЛА =====
-        event_date = None
-        date_str = (
-            raw_data.get('startDate', '')
-            or raw_data.get('date', '')
-        )
-        if date_str:
-            event_date = self._parse_date(date_str)
-
-        # ===== ДАТА ОКОНЧАНИЯ =====
-        event_end = None
-        end_str = raw_data.get('endDate', '')
-        if end_str:
-            event_end = self._parse_date(end_str)
-
-        # ===== EXTERNAL ID =====
+        # ID
         ext_id = (
-            raw_data.get('identifier', '')       # schema.org
-            or raw_data.get('id', '')
-            or f"jb-{hash(raw_data.get('url', '')) & 0xFFFFFFFF}"
+            raw.get('identifier', '')
+            or raw.get('id', '')
+            or f"jb-{hash(raw.get('url', '')) & 0xFFFFFFFF}"
         )
-
-        # ===== SOURCE URL =====
-        source_url = (
-            raw_data.get('url', '')
-            or f"https://www.jambase.com/event/{raw_data.get('id', '')}"
-        )
-
-        # ===== IMAGE =====
-        image = raw_data.get('image', '') or ''
-        if isinstance(image, list) and image:
-            image = image[0]
-        if isinstance(image, dict):
-            image = image.get('url', '')
-
-        # ===== ГОРОД: из venue → из country_code =====
-        city = venue.get('city', '')
+        # "jambase:14276108" → "jb-14276108"
+        ext_id = str(ext_id).replace('jambase:', 'jb-')[:100]
 
         return {
-            'external_id': str(ext_id),
-            'source_type': self.source.source_type,
-            'source_url': source_url,
-            'title': (
-                raw_data.get('name', '')
-                or raw_data.get('title', '')
-            ),
-            'description': raw_data.get('description', '') or '',
+            'external_id': ext_id,
+            'source_type': 'SITE',
+            'source_url': raw.get('url', '') or '',
+            'title': raw.get('name', '') or '',
+            'description': raw.get('description', '') or '',
             'media_files': [],
-            'country': self._normalize_country(
-                venue.get('country', '') or country_code
-            ),
-            'city': city,
-            'venue_name': venue.get('name', ''),
-            'venue_address': venue.get('address', ''),
+            'country': country,
+            'city': venue.get('city', ''),
+            'venue_name': venue.get('venue_name', ''),
+            'venue_address': venue.get('venue_address', ''),
             'location': '',
             'latitude': venue.get('latitude'),
             'longitude': venue.get('longitude'),
@@ -480,20 +326,19 @@ class JamBaseParser(BaseParser):
             'rsvp_url': '',
             'author_name': '',
             'author_contact': '',
-            'artists': artist_names,
-            'genre': raw_data.get('genre', ''),
+            'artists': artists,
+            'genre': genre,
             'image_url': image,
-            'raw_data': raw_data,
+            'raw_data': raw,
             'is_processed': True,
         }
 
-    def _parse_date(self, date_str):
-        """Парсинг даты из различных форматов"""
-        if not date_str:
+    def _parse_date(self, s):
+        if not s:
             return None
         try:
             dt = datetime.fromisoformat(
-                date_str.replace('Z', '+00:00')
+                s.replace('Z', '+00:00')
             )
             return (
                 timezone.make_aware(dt)
@@ -501,15 +346,29 @@ class JamBaseParser(BaseParser):
             )
         except (ValueError, TypeError):
             pass
-
         try:
-            from dateutil import parser as date_parser
-            dt = date_parser.parse(date_str)
+            from dateutil import parser as dp
+            dt = dp.parse(s)
             return (
                 timezone.make_aware(dt)
                 if dt.tzinfo is None else dt
             )
         except (ValueError, TypeError):
             pass
-
         return None
+    def _extract_genres(self, raw):
+        """performer[].genre → max 3 уникальных жанра"""
+        performers = raw.get('performer') or []
+        if not isinstance(performers, list):
+            performers = [performers]
+        genres = set()
+        for p in performers:
+            if isinstance(p, dict):
+                g = p.get('genre', [])
+                if isinstance(g, list):
+                    genres.update(g)
+                elif isinstance(g, str) and g:
+                    genres.add(g)
+        # Берём макс 3 жанра, обрезаем до 95 символов
+        result = ', '.join(sorted(genres)[:3])
+        return result[:95]

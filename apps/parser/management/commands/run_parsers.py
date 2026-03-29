@@ -9,8 +9,17 @@ logger = logging.getLogger(__name__)
 # Маппинг доменов → классы парсеров (fallback, если parser_class не задан в БД)
 DOMAIN_PARSER_MAP = {
     'ra.co': 'apps.parser.parsers.ra_parser.RAParser',
-    'allevents.in': 'apps.parser.parsers.allevents_parser.AllEventsParser',
     'jambase.com': 'apps.parser.parsers.jambase_parser.JamBaseParser',
+    'concerts50.com': 'apps.parser.parsers.concerts50_parser.Concerts50Parser',
+    'cairospots.com': 'apps.parser.parsers.cairospots_parser.CairoSpotsParser',
+    'eventbrite': 'apps.parser.parsers.eventbrite_parser.EventbriteParser',
+    'eventix.am': 'apps.parser.parsers.eventix_parser.EventixParser',
+    'bugece.co': 'apps.parser.parsers.bugece_parser.BugeceParser',
+    'uoblive.asia': 'apps.parser.parsers.uoblive_parser.UOBLiveParser',
+    'livenationtero.co.th': 'apps.parser.parsers.livenationtero_parser.LiveNationTeroParser',
+    'indiaeve.com': 'apps.parser.parsers.indiaeve_parser.IndiaEveParser',
+    'facebook.com': 'apps.parser.parsers.facebook_parser.FacebookParser',
+    't.me': 'apps.parser.parsers.telegram_parser.TelegramParser',
 }
 
 

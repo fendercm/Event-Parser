@@ -32,7 +32,16 @@ services:
       - DATABASE_URL=postgres://postgres:postgres@db:5432/event_parser
       - REDIS_URL=redis://redis:6379/0
     shm_size: '2gb'  # ← ВАЖНО для Playwright
-
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    environment:
+      - LOG_LEVEL=info
+      - TZ=UTC
+    ports:
+      - "8191:8191"
+    restart: unless-stopped
+  
   celery_worker:
     build: .
     command: celery -A config worker --loglevel=info
@@ -63,3 +72,4 @@ services:
 
 volumes:
   postgres_data:
+ 
